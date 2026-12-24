@@ -56,14 +56,28 @@ function retrieve(chunks: Chunk[], query: string, topK = 4): Hit[] {
   }).filter(h => h.score > 0).sort((a, b2) => b2.score - a.score).slice(0, topK)
 }
 
-function extractiveAnswer(query: string, hits: Hit[]): string {
-  if (!hits.length) return '我在目前文件裡找不到相關內容，無法根據文件回答。請換個問法，或先加入包含答案的文件。'
+function extractiveAnswer(query: string, hits: Hit[]): { text: string; hits: Hit[] } {
+  const noAnswer = '我在目前文件裡找不到相關內容，無法根據文件回答。請換個問法，或先加入包含答案的文件。'
+  if (!hits.length) return { text: noAnswer, hits: [] }
   const sentences = hits.flatMap(h => h.chunk.text.split(/(?<=[。！？.!?])\s*/).map(s => ({ s: s.trim(), h })))
     .filter(x => x.s.length > 4)
   const q = new Set(tokenize(query))
   const ranked = sentences.map(x => ({ ...x, rel: tokenize(x.s).filter(t => q.has(t)).length }))
-    .sort((a, b) => b.rel - a.rel).slice(0, 3)
-  return ranked.map(x => x.s).join(' ') + `\n\n（根據 ${hits.map(h => `《${h.chunk.docName}》片段 ${h.chunk.index + 1}`).join('、')} 回答）`
+    .filter(x => x.rel > 0).sort((a, b) => b.rel - a.rel || b.h.score - a.h.score)
+  const seen = new Set<string>()
+  const selected = ranked.filter(x => {
+    if (seen.has(x.s)) return false
+    seen.add(x.s)
+    return true
+  }).slice(0, 3)
+  if (!selected.length) return { text: noAnswer, hits: [] }
+  const sources: Hit[] = []
+  const lines = selected.map(x => {
+    let index = sources.findIndex(h => h.chunk.id === x.h.chunk.id)
+    if (index < 0) { sources.push(x.h); index = sources.length - 1 }
+    return `${x.s} [${index + 1}]`
+  })
+  return { text: lines.join(' '), hits: sources }
 }
 
 export default function App() {
@@ -111,7 +125,7 @@ export default function App() {
     setMsgs(m => [...m, { role: 'user', text: q }])
     const hits = retrieve(chunks, q)
     try {
-      let answer: string, mode: string
+      let answer: string, mode: string, displayHits = hits
       if (apiKey.trim()) {
         localStorage.setItem('rag-api-key', apiKey.trim())
         const context = hits.map((h, i) => `[${i + 1}] 《${h.chunk.docName}》片段 ${h.chunk.index + 1}\n${h.chunk.text}`).join('\n\n')
@@ -129,13 +143,16 @@ export default function App() {
         mode = `LLM 生成（${model}）＋ BM25 檢索`
       } else {
         await new Promise(r => setTimeout(r, 350))
-        answer = extractiveAnswer(q, hits)
+        const result = extractiveAnswer(q, hits)
+        answer = result.text
+        displayHits = result.hits
         mode = '本機萃取式回答（未填 API Key）＋ BM25 檢索'
       }
-      setMsgs(m => [...m, { role: 'assistant', text: answer, hits, mode }])
+      setMsgs(m => [...m, { role: 'assistant', text: answer, hits: displayHits, mode }])
     } catch (e) {
       setError(e instanceof Error ? e.message : '回答失敗，請稍後再試。')
-      setMsgs(m => [...m, { role: 'assistant', text: extractiveAnswer(q, hits), hits, mode: 'LLM 失敗，改用本機萃取式回答' }])
+      const result = extractiveAnswer(q, hits)
+      setMsgs(m => [...m, { role: 'assistant', text: result.text, hits: result.hits, mode: 'LLM 失敗，改用本機萃取式回答' }])
     } finally { setBusy(false) }
   }
 
